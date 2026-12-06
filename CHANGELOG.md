@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.2.4] — 2026-12-06
+
 ### Security
 - Fail-closed agent host and command-set authorization.
 - Fresh policy validation before command dispatch.
@@ -12,6 +14,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - No automatic replay after an uncertain execution outcome.
 - Legacy queue migration without execution of historical requests.
 - Isolated S1-S3 release integration tests.
+
+### Upgrade notes
+- Security-related compatibility change: each agent needs explicit allowed hosts and enabled allow command sets. Empty lists deny access; new hosts are not automatically granted.
+- Use named agents instead of the legacy global execution key. Its previous compatibility setting no longer enables agent execution through the guarded entry points.
+- Before upgrading, quiesce agent requests, resolve pending approvals and make a protected backup. Existing JSON approval records are retained and imported as non-executable history; pending legacy requests must be resubmitted.
+- The SQLite approval queue does not guarantee exactly-once remote effects. After a lost connection or crash, reconcile an uncertain operation before any manual retry. Do not replay old queue entries on rollback.
 
 ## [0.2.3] — 2026-10-17
 

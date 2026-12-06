@@ -94,7 +94,7 @@ The UI asks and retries the action automatically.
 | Lockout duration | 15 min | |
 | Identity confirmation valid | 10 min | |
 | Sensitive actions only over HTTPS | off | |
-| Accept the legacy global API key | off | Keys without agent restrictions; create a dedicated agent instead |
+| Accept the legacy global API key | off | Legacy compatibility setting; does not enable guarded agent execution in 0.2.4. Use named agents. |
 
 **End all sessions** revokes every session and remembered device at once.
 
@@ -141,7 +141,7 @@ effective_allow = (host_allow ∩ agent_allow) - (host_deny ∪ agent_deny)
 In plain language:
 - A command must be allowed by **both** the host and the agent (intersection)
 - If either the host or the agent has a deny set containing the command, it's blocked (union of denies)
-- An agent with no assigned allow sets inherits all host allows (intersection is not restrictive)
+- An agent without enabled allow command sets has no command permissions. Explicit host assignment is also required.
 
 ### Example setup
 
@@ -161,7 +161,7 @@ Now `docker ps` works on web-server but not on db-server. And `rm` is blocked ev
 
 ### Editing command sets
 
-Changes to a command set apply immediately to all hosts and agents that reference it. No need to update each host individually.
+Changes to a command set affect all hosts and agents that reference it. The execution path revalidates current policy before dispatch; an operation already dispatched cannot be revoked retroactively.
 
 ---
 
@@ -269,7 +269,7 @@ The type affects the icon in the UI but not the functionality — all agents use
 | Setting | Description |
 |---------|-------------|
 | **Command Sets** | Which command sets this agent can use (allow/deny). Combined with host sets via the authorization formula |
-| **Allowed Hosts** | Restrict agent to specific hosts (empty = all enabled hosts) |
+| **Allowed Hosts** | Explicit host assignment (empty = no hosts) |
 | **Rate Limit** | Max requests per minute for this agent |
 | **API Key** | Stored only as an HMAC-SHA256 hash, **shown once** when issued. Used for `/api/exec` calls |
 | **Allowed IP / CIDR** | The key is accepted only from these addresses (empty = any) |
@@ -281,12 +281,12 @@ The agent card shows when and from which IP the key was last used. A refused key
 
 ### MCP connector agents
 
-When Claude.ai or Cursor connects via MCP, an agent is created automatically during the OAuth flow. The agent ID is derived from the OAuth client registration.
+When Claude.ai or Cursor connects via MCP, an agent is created automatically during the OAuth flow. The agent ID is derived from the OAuth client registration. Assign the intended hosts and enabled allow command sets explicitly before permitting execution.
 
 ### Multiple agents
 
 You can create separate agents for different use cases:
-- `claude-readonly` — only `system-basic` commands, all hosts
+- `claude-readonly` — only `system-basic` commands, explicitly assigned intended hosts
 - `claude-docker` — `system-basic` + `docker-service`, specific hosts
 - `cursor-dev` — broader access for development workflows
 

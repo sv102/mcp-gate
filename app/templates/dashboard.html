@@ -102,7 +102,7 @@
               <span class="badge" :class="a.enabled?'badge-ok':'badge-err'" style="font-size:9px" x-text="a.enabled?'ON':'OFF'"></span>
             </div>
           </div>
-          <div class="dash-tile-meta" x-text="(a.type||'custom')+' · '+(a.allowed_hosts?.length?a.allowed_hosts.length+' hosts':'all hosts')"></div>
+          <div class="dash-tile-meta" x-text="(a.type||'custom')+' · '+(a.allowed_hosts?.length?a.allowed_hosts.length+' hosts':'no hosts')"></div>
           <div class="dash-tile-tags">
             <template x-for="sid in (a.command_sets||[])" :key="sid">
               <a :href="'/command-sets#'+sid" class="tag-set"

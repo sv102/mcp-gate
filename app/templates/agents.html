@@ -56,7 +56,7 @@ input:checked+.toggle-slider:before{transform:translateX(16px)}
           <span class="badge" style="font-size:10px" x-text="(a.rate_limit||60)+'/min'"></span>
           <span x-show="(a.auto_off_min||0)>0" class="badge badge-warn" style="font-size:10px" :title="'Временный доступ: включение = грант на '+a.auto_off_min+' мин'" x-text="grantLabel(a)"></span>
           <span x-show="(a.allowed_hosts||[]).length" class="badge badge-cyan" style="font-size:10px" x-text="(a.allowed_hosts||[]).length+' hosts'"></span>
-          <span x-show="!(a.allowed_hosts||[]).length" class="badge" style="font-size:10px">All hosts</span>
+          <span x-show="!(a.allowed_hosts||[]).length" class="badge" style="font-size:10px">No hosts</span>
         </div>
         <div class="flex" style="gap:4px;flex-wrap:wrap">
           <template x-for="sid in (a.command_sets||[])" :key="sid">
@@ -131,7 +131,7 @@ input:checked+.toggle-slider:before{transform:translateX(16px)}
 
         <!-- Allowed Hosts -->
         <div class="form-row">
-          <label>Allowed Hosts <span class="text-muted" style="font-weight:normal;font-size:11px" x-text="(f.allowed_hosts||[]).length?'('+f.allowed_hosts.length+' selected)':'(all hosts)'"></span></label>
+          <label>Allowed Hosts <span class="text-muted" style="font-weight:normal;font-size:11px" x-text="(f.allowed_hosts||[]).length?'('+f.allowed_hosts.length+' selected)':'(no access)'"></span></label>
           <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">
             <template x-for="h in allHosts" :key="h.id">
               <div class="host-chip" :class="(f.allowed_hosts||[]).includes(h.id)?'selected':''" @click="toggleHost(h.id)">
@@ -232,7 +232,7 @@ input:checked+.toggle-slider:before{transform:translateX(16px)}
           <template x-for="hid in (detail.allowed_hosts||[])" :key="hid">
             <span class="badge badge-cyan" x-text="hid"></span>
           </template>
-          <span x-show="!(detail.allowed_hosts||[]).length" class="text-muted" style="font-size:12px">All hosts (unrestricted)</span>
+          <span x-show="!(detail.allowed_hosts||[]).length" class="text-muted" style="font-size:12px">No hosts assigned (access denied)</span>
         </div>
 
         <!-- Command sets -->

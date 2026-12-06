@@ -78,7 +78,7 @@ LLM Agent ──MCP Protocol──▶ MCP Gate ──SSH──▶ Your Servers
 | ⏱ **Timed (just-in-time) agents** | `auto_off_min` opens a grant for N minutes; the agent switches itself off when it expires. |
 | 🔔 **Events → your channel** | Logins, agent/host/secret changes, key issue, blocked commands, approvals, OAuth… delivered through a durable outbox with retries to a notify-gate JSON source, Telegram or SMTP. Flood aggregation, per-event severity, delivery journal. |
 | 📈 **Activity dashboard + `/metrics`** | Hourly ok / blocked / error / pending for 24 h, 7 d, 30 d; per agent and per host; top block reasons. Prometheus endpoint restricted by `METRICS_CIDRS`. |
-| 🧱 **Safer defaults** | Container runs as an unprivileged user (uid 10001), bind address via `MCPGATE_BIND`, legacy global API key refused by default, argon2id passwords, signed sessions with idle/absolute timeouts, `SameSite=Strict` and `Origin` checks. |
+| 🧱 **Safer defaults** | Container runs as an unprivileged user (uid 10001), bind address via `MCPGATE_BIND`, legacy global agent execution key refused, argon2id passwords, signed sessions with idle/absolute timeouts, `SameSite=Strict` and `Origin` checks. |
 
 Upgrading from 0.1.x? See [Updating](#updating).
 
@@ -411,6 +411,17 @@ docker compose up -d
 
 Your data in `./data/` is preserved across updates.
 
+### Upgrading to 0.2.4
+
+This security release changes agent permission defaults:
+
+- Explicitly assign every intended host and enabled allow command set to each agent before upgrading. Empty host or allow lists now deny access. New hosts are not automatically assigned.
+- Use named agent credentials. Do not rely on the legacy global execution key.
+- Quiesce requests, resolve pending approvals and back up the data directory and configuration securely before restarting. The JSON approval queue is retained as history; its entries are not replayed. A pending legacy request must be submitted again if still needed.
+- The new SQLite queue prevents competing execution claims. An uncertain remote outcome requires manual reconciliation; never blindly retry. When rolling back, preserve both queue histories and audit, and reconcile outstanding work first.
+
+Command authorization is not an OS sandbox. Only grant script execution to trusted agents; enforce host-level least privilege and avoid placing secrets in command arguments or outputs.
+
 ### Upgrading to 0.2.x
 
 ```bash
@@ -420,7 +431,7 @@ chown -R 10001:10001 ./data   # the container now runs as an unprivileged user
 - All admin sessions end after the upgrade; the first login starts the 2FA enrollment wizard.
 - Add `MCPGATE_KEY_PEPPER`, `MCPGATE_MASTER_KEY`, `MCPGATE_SESSION_KEY` to `.env` and **back up `.env`**: without them agent keys cannot be verified and secrets cannot be decrypted.
 - Existing agent keys keep working (migrated to HMAC on start); keys are no longer revealable.
-- A client still using the legacy global API key is refused by default; create a dedicated agent, or (temporarily) enable Settings → Security → "Accept the legacy global API key".
+- Migrate clients using the legacy global execution key to dedicated named agents. In 0.2.4 the compatibility toggle no longer enables agent execution through guarded entry points.
 - New port binding: set `MCPGATE_BIND` if you want to keep the UI off other interfaces.
 
 ---
@@ -504,7 +515,7 @@ GET /api/hosts
 ### Health Check
 
 ```http
-GET /health → {"status": "ok", "version": "0.2.3", "hosts": 3, "agents": 2}
+GET /health → {"status": "ok", "version": "0.2.4", "hosts": 3, "agents": 2}
 ```
 
 ### MCP Protocol
