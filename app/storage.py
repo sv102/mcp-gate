@@ -8,6 +8,8 @@ Handles hosts, command sets (allow/deny), secrets, agents, audit, config.
 
 import json, os, re, time, uuid, hashlib
 import contextvars, copy
+from contextlib import contextmanager
+from approval_queue import ApprovalQueue
 from pathlib import Path
 from typing import Optional
 
@@ -20,6 +22,7 @@ CONFIG_FILE = DATA_DIR / "config.yaml"
 AUDIT_FILE = DATA_DIR / "audit.jsonl"
 AUDIT_ARCHIVE = DATA_DIR / "audit_archive.jsonl"
 QUEUE_FILE = DATA_DIR / "approval_queue.json"
+_approval_queue = ApprovalQueue(DATA_DIR / "approval_queue.sqlite3", QUEUE_FILE)
 COMMAND_SETS_FILE = DATA_DIR / "command_sets.yaml"
 SECRETS_FILE = DATA_DIR / "secrets.yaml"
 AGENTS_FILE = DATA_DIR / "agents.yaml"
@@ -34,10 +37,18 @@ client_ip_var = contextvars.ContextVar("client_ip", default="")  # set per reque
 # Agent key cache: {encrypted_key: agent_id} — avoids O(n) Fernet per request
 _agent_key_cache: dict[str, str] = {}
 
-# Command set cache: {set_id: (command_set_dict, expires_ts)}
-# Reduces YAML reads on the hot path (check_command_authorized).
-_cs_cache: dict[str, tuple] = {}
-_CS_CACHE_TTL = 5.0  # seconds
+# Свежий снимок для одного решения перед исполнением.
+_policy_snapshot = contextvars.ContextVar("policy_snapshot", default=None)
+
+
+@contextmanager
+def fresh_policy():
+    token = _policy_snapshot.set({})
+    try:
+        yield
+    finally:
+        _policy_snapshot.reset(token)
+
 
 # ═══ Agent type registry ═══
 AGENT_TYPES = {
@@ -82,6 +93,12 @@ _yaml_cache: dict[str, tuple] = {}
 def _load_yaml_file(path: "Path"):
     """Parse a YAML file through the mtime cache. Returns parsed object or None."""
     key = str(path)
+    snap = _policy_snapshot.get()
+    if snap is not None and path in (HOSTS_FILE, AGENTS_FILE, COMMAND_SETS_FILE):
+        if key not in snap:
+            # Missing/invalid policy is not silently replaced by cached permissions.
+            snap[key] = yaml.safe_load(path.read_text())
+        return snap[key]
     try:
         mtime = path.stat().st_mtime
     except OSError:
@@ -572,13 +589,7 @@ def save_command_sets(s: list[dict]):
 
 
 def get_command_set(sid: str) -> Optional[dict]:
-    now = time.time()
-    cached = _cs_cache.get(sid)
-    if cached and cached[1] > now:
-        return cached[0]
-    found = next((s for s in load_command_sets() if s.get("id") == sid), None)
-    _cs_cache[sid] = (found, now + _CS_CACHE_TTL)
-    return found
+    return next((s for s in load_command_sets() if s.get("id") == sid), None)
 
 
 def upsert_command_set(cs: dict):
@@ -587,11 +598,9 @@ def upsert_command_set(cs: dict):
         if s["id"] == cs["id"]:
             sets[i] = cs
             save_command_sets(sets)
-            _cs_cache.pop(cs["id"], None)
             return
     sets.append(cs)
     save_command_sets(sets)
-    _cs_cache.pop(cs["id"], None)
 
 
 def delete_command_set(sid: str) -> bool:
@@ -600,7 +609,6 @@ def delete_command_set(sid: str) -> bool:
     if len(n) == len(sets):
         return False
     save_command_sets(n)
-    _cs_cache.pop(sid, None)
     return True
 
 
@@ -644,6 +652,18 @@ def get_effective_deny(host: dict) -> set:
     return _collect_commands_from_sets(host.get("command_sets", []), "deny")
 
 
+def check_agent_host(host: dict, agent: Optional[dict]) -> tuple[bool, str]:
+    # Именованный агент получает только явно назначенные хосты.
+    if not host or not host.get("enabled", True):
+        return False, "host unavailable"
+    if not agent_active(agent):
+        return False, "agent inactive"
+    hosts = agent.get("allowed_hosts")
+    if not isinstance(hosts, list) or host.get("id") not in hosts:
+        return False, "host not assigned to agent"
+    return True, "ok"
+
+
 def check_command_authorized(host: dict, agent: Optional[dict], cmd: str) -> tuple[bool, str]:
     """
     Check if command is authorized given host + agent context.
@@ -652,11 +672,15 @@ def check_command_authorized(host: dict, agent: Optional[dict], cmd: str) -> tup
     Logic:
     1. host_allow = own whitelist + allow-sets of host
     2. host_deny  = deny-sets of host
-    3. If agent has allow-sets: agent_allow = allow-sets of agent → intersect with host_allow
+    3. Named agent: always intersect enabled agent allow-sets with host_allow
     4. agent_deny = deny-sets of agent
     5. final = effective_allow - all_deny
     """
     # Host allow: own whitelist + allow command sets
+    if agent is not None:
+        ok, reason = check_agent_host(host, agent)
+        if not ok:
+            return False, reason
     host_allow_cmds = {w["cmd"] for w in host.get("whitelist", [])}
     host_allow_cmds |= _collect_commands_from_sets(host.get("command_sets", []), "allow")
 
@@ -669,22 +693,23 @@ def check_command_authorized(host: dict, agent: Optional[dict], cmd: str) -> tup
         return False, "blocked by host deny list"
 
     # Agent restrictions
-    if agent:
+    if agent is not None:
         # Agent deny (highest priority)
         agent_deny = _collect_commands_from_sets(agent.get("command_sets", []), "deny")
         if cmd in agent_deny:
             return False, "blocked by agent deny list"
 
-        # Agent allow (intersection)
-        agent_allow_sets = [sid for sid in agent.get("command_sets", [])
-                           if (cs := get_command_set(sid)) and cs.get("enabled", True)
-                           and cs.get("type", "allow") == "allow"]
-        if agent_allow_sets:
-            agent_allow_cmds = _collect_commands_from_sets(agent.get("command_sets", []), "allow")
-            if cmd not in agent_allow_cmds:
-                return False, "not in agent allow list (intersection)"
+        # Пустые, отключённые и отсутствующие allow-наборы не дают прав.
+        agent_allow_cmds = _collect_commands_from_sets(agent.get("command_sets", []), "allow")
+        if cmd not in agent_allow_cmds:
+            return False, "not in agent allow list (intersection)"
 
     return True, "ok"
+
+
+def get_agent_whitelist(host: dict, agent: Optional[dict]) -> list[dict]:
+    return [w for w in get_effective_whitelist(host)
+            if check_command_authorized(host, agent, w["cmd"])[0]]
 
 
 def find_whitelist_entry(host: dict, cmd: str) -> Optional[dict]:
@@ -933,85 +958,35 @@ def trim_audit() -> int:
 # ═══ Approval Queue ═══
 
 def load_queue() -> list[dict]:
-    if not QUEUE_FILE.exists():
-        return []
-    try:
-        return json.loads(QUEUE_FILE.read_text()) or []
-    except:
-        return []
-
-
-def save_queue(q: list[dict]):
-    _atomic_write(QUEUE_FILE, json.dumps(q, ensure_ascii=False, indent=2))
+    return _approval_queue.list()
 
 
 def add_to_queue(item: dict) -> str:
-    item.update(approval_id=str(uuid.uuid4())[:8], created_at=time.time(), status="pending")
-    q = load_queue()
-    q.append(item)
-    save_queue(q)
-    return item["approval_id"]
+    return _approval_queue.add(item)
 
 
 def resolve_approval(aid: str, decision: str) -> Optional[dict]:
-    q = load_queue()
-    for i in q:
-        if i["approval_id"] == aid and i["status"] == "pending":
-            i.update(status=decision, resolved_at=time.time())
-            save_queue(q)
-            return i
-    return None
+    return _approval_queue.resolve(aid, decision)
 
 
 def get_pending_approvals() -> list[dict]:
-    return [i for i in load_queue() if i["status"] == "pending"]
-
-
-def set_queue_result(aid: str, result: dict) -> bool:
-    """SV_MCPGATE_V015: store the single execution result for the MCP waiter; drop the payload."""
-    keep = ("status", "exit_code", "output", "stderr", "error", "duration_ms", "truncated")
-    q = load_queue()
-    for i in q:
-        if i.get("approval_id") == aid:
-            i["result"] = {k: result[k] for k in keep if k in result}
-            i.pop("payload", None)
-            save_queue(q)
-            return True
-    return False
+    return _approval_queue.list("pending")
 
 
 def get_queue_item(aid: str) -> Optional[dict]:
-    """Get approval queue item by approval_id. Returns None if not found."""
-    return next((i for i in load_queue() if i.get("approval_id") == aid), None)
+    return _approval_queue.get(aid)
 
 
-def update_queue_status(aid: str, status: str) -> bool:
-    """Update status of an approval queue item. Returns True if found."""
-    q = load_queue()
-    for i in q:
-        if i.get("approval_id") == aid:
-            i["status"] = status
-            i["resolved_at"] = time.time()
-            save_queue(q)
-            return True
-    return False
+def start_queue_execution(aid: str, trigger: str) -> Optional[dict]:
+    return _approval_queue.start(aid, trigger)
+
+
+def finish_queue_execution(aid: str, result: dict) -> bool:
+    return _approval_queue.finish(aid, result)
 
 
 def cleanup_expired(default_timeout=300) -> list[dict]:
-    q, now, expired = load_queue(), time.time(), []
-    for i in q:
-        if i["status"] != "pending":
-            continue
-        if i.get("approval_mode") == "strict":
-            continue
-        if now - i["created_at"] > i.get("timeout", default_timeout):
-            auto = "timeout_approve" if i.get("approval_mode") == "optimistic" else "timeout_reject"
-            i.update(status="approved" if auto == "timeout_approve" else "rejected",
-                     resolved_at=now, auto_resolved=auto)
-            expired.append(i)
-    if expired:
-        save_queue(q)
-    return expired
+    return _approval_queue.expire(default_timeout)
 
 
 # ═══ Backup ═══

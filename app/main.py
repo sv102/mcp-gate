@@ -164,11 +164,15 @@ async def api_exec(req: ExecReq, x_api_key: str = Header("")):
     agent_id = app_state.validate_api_key(x_api_key)
     if not agent_id:
         raise HTTPException(401)
+    if agent_id == "__global__":
+        raise HTTPException(403, "Named agent required")
     h = storage.get_host(req.host_id)
     if not h:
         raise HTTPException(404, f"Host {req.host_id} not found")
-    if not h.get("enabled", True):
-        raise HTTPException(403, "Host disabled")
+    agent = storage.get_agent(agent_id)
+    ok, reason = storage.check_agent_host(h, agent)
+    if not ok:
+        raise HTTPException(403, reason)
     if not app_state.check_rate_limit(f"host:{req.host_id}", h.get("rate_limit", 10)):
         e = {"host_id": req.host_id, "command": req.command, "source": req.source,
              "agent_id": agent_id, "status": "blocked", "reason": "rate_limit"}
@@ -176,7 +180,6 @@ async def api_exec(req: ExecReq, x_api_key: str = Header("")):
         await app_state.ws_broadcast(e)
         return JSONResponse({"status": "blocked", "reason": "Rate limit"}, 429)
 
-    agent = storage.get_agent(agent_id) if agent_id != "__global__" else None
     result = await executor.execute_command(
         host=h, command=req.command, agent=agent, agent_id=agent_id,
         source=req.source, args=req.args, bcast_fn=app_state.ws_broadcast,
@@ -231,13 +234,14 @@ async def api_approve(aid: str):
         r = await asyncio.to_thread(executor.run_queued, it)
     except Exception as exc:
         r = {"status": "error", "error": str(exc), "duration_ms": 0}
-    storage.set_queue_result(aid, r)
+    current = storage.get_queue_item(aid) or {}
+    status = current.get("status", "unknown")
     app_state.signal_approval(aid)
     e = {"host_id": it["host_id"], "command": it["command"], "source": "manual_approve",
          "approval_id": aid, "agent_id": it.get("agent_id", ""), **r}
     storage.append_audit(e)
     await app_state.ws_broadcast(e)
-    return {"status": "approved", "result": r}
+    return {"status": status, "execution_state": current.get("execution_state", "unknown"), "result": r}
 
 
 @app.get("/api/admin/pending")
@@ -261,10 +265,11 @@ async def api_reject(aid: str):
 
 @app.get("/api/approval/{aid}")
 async def api_approval_status(aid: str):
-    for i in storage.load_queue():
-        if i["approval_id"] == aid:
-            return {"approval_id": aid, "status": i["status"],
-                    "host_id": i.get("host_id"), "command": i.get("command")}
+    i = storage.get_queue_item(aid)
+    if i:
+        return {"approval_id": aid, "status": i["status"],
+                "execution_state": i.get("execution_state", "unknown"),
+                "host_id": i.get("host_id"), "command": i.get("command")}
     raise HTTPException(404)
 
 

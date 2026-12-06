@@ -31,39 +31,20 @@ async def approval_loop():
                 auto = it.get("auto_resolved", "")
 
                 if auto == "timeout_approve":
-                    h = storage.get_host(it["host_id"])
-                    if h:
-                        # Re-check authorization (whitelist may have changed since queuing)
-                        _agent = storage.get_agent(it.get("agent_id")) if it.get("agent_id") else None
-                        _ok, _reason = storage.check_command_authorized(h, _agent, it["command"])
-                        if _ok and it.get("agent_id") not in (None, "", "__global__") and not storage.agent_active(_agent):  # SV_MCPGATE_016
-                            _ok, _reason = False, "agent inactive (disabled or grant expired)"
-                        if not _ok:
-                            e = {"host_id": it["host_id"], "command": it["command"],
-                                 "source": "auto_approve_denied", "approval_id": aid,
-                                 "status": "blocked", "reason": f"recheck: {_reason}"}
-                            storage.update_queue_status(aid, "rejected")
-                            storage.append_audit(e)
-                            await app_state.ws_broadcast(e)
-                            app_state.signal_approval(aid)
-                            continue
-
-                        d = h.get("exec_delay", 0)
-                        if d > 0:
-                            await asyncio.sleep(d)
-                        r = await asyncio.to_thread(executor.run_queued, it)  # SV_MCPGATE_V015
-                        e = {"host_id": it["host_id"], "command": it["command"],
-                             "source": "auto_approve", "approval_id": aid, **r}
-                        storage.update_queue_status(aid, "approved")
-                        storage.set_queue_result(aid, r)
-                        storage.append_audit(e)
-                        await app_state.ws_broadcast(e)
+                    h = storage.get_host(it["host_id"]) or {}
+                    d = h.get("exec_delay", 0)
+                    if d > 0:
+                        await asyncio.sleep(d)
+                    r = await asyncio.to_thread(executor.run_queued, it, "timeout")
+                    e = {"host_id": it["host_id"], "command": it["command"],
+                         "source": "auto_approve", "approval_id": aid, **r}
+                    storage.append_audit(e)
+                    await app_state.ws_broadcast(e)
 
                 elif auto == "timeout_reject":
                     e = {"host_id": it["host_id"], "command": it["command"],
                          "source": "auto_reject", "approval_id": aid,
                          "status": "rejected", "reason": "Timeout"}
-                    storage.update_queue_status(aid, "rejected")
                     storage.append_audit(e)
                     await app_state.ws_broadcast(e)
 

@@ -115,11 +115,11 @@ def _require_mcp_auth(request: Request) -> dict:
         raise HTTPException(401, "Invalid or expired token")
     # ── Check agent is still enabled (toggle OFF = instant block) ──
     agent_id = entry.get("agent_id", "")
-    if agent_id:
-        agent = storage.get_agent(agent_id)
-        if not storage.agent_active(agent):  # SV_MCPGATE_OPS
-            log.warning(f"MCP request blocked: agent '{agent_id}' is disabled")
-            raise HTTPException(403, f"Agent '{agent_id}' is disabled")
+    if not agent_id or agent_id == "__global__":
+        raise HTTPException(403, "Named agent required")
+    agent = storage.get_agent(agent_id)
+    if not storage.agent_active(agent):
+        raise HTTPException(403, "Agent inactive")
     return entry
 
 
@@ -131,32 +131,22 @@ def _build_capabilities_summary(agent_id: str) -> str:
     """Build a compact summary of allowed hosts + command sets for this agent.
     Used in exec_command tool description so the LLM knows what's available upfront."""
     agent = storage.get_agent(agent_id) if agent_id else None
-    allowed_hosts = agent.get("allowed_hosts", []) if agent else []
-    agent_cs = set(agent.get("command_sets", [])) if agent else set()
+    if not storage.agent_active(agent):
+        return "No hosts available."
 
     lines = []
     for h in storage.load_hosts():
-        if not h.get("enabled", True):
-            continue
-        if allowed_hosts and h["id"] not in allowed_hosts:
+        if not storage.check_agent_host(h, agent)[0]:
             continue
 
-        host_cs_ids = h.get("command_sets", [])
-        # Effective sets = intersection of host sets with agent sets (if agent has sets)
-        if agent_cs:
-            effective_cs_ids = [sid for sid in host_cs_ids if sid in agent_cs]
-        else:
-            effective_cs_ids = host_cs_ids
-
-        # Filter to allow-type only
+        effective = {w["cmd"] for w in storage.get_agent_whitelist(h, agent)}
         cs_summaries = []
-        for sid in effective_cs_ids:
+        for sid in h.get("command_sets", []):
             cs = storage.get_command_set(sid)
-            if not cs or not cs.get("enabled", True):
+            if not cs or not cs.get("enabled", True) or cs.get("type", "allow") != "allow":
                 continue
-            if cs.get("type", "allow") != "allow":
-                continue
-            cs_summaries.append(sid)  # SV_MCPGATE_V015: ids only — details via list_capabilities
+            if any(c["cmd"] in effective for c in cs.get("commands", [])):
+                cs_summaries.append(sid)
 
         if cs_summaries:
             lines.append(f"{h['id']}: {', '.join(cs_summaries)}")
@@ -327,9 +317,12 @@ async def _wait_result(aid: str, mode: str, expires_at) -> str:
         if "result" in item:
             auto = " (auto-approved, optimistic)" if item.get("auto_resolved") == "timeout_approve" else ""
             return _fmt_result(item["result"], auto)
-        return f"Approved, still executing (approval_id={aid}) — result will be in audit."
+        state = item.get("execution_state", "unknown")
+        return f"Approved; execution state={state}, outcome unconfirmed (approval_id={aid}). Do not repeat without reconciliation."
     if st == "rejected":
-        why = "expired without approval" if item.get("auto_resolved") == "timeout_reject" else "rejected by operator"
+        why = ("authorization recheck failed" if item.get("result", {}).get("status") == "blocked"
+               else "expired without approval" if item.get("auto_resolved") == "timeout_reject"
+               else "rejected by operator")
         return f"Rejected: {why} (mode={mode}, approval_id={aid})"
     if st == "pending":
         return f"Pending approval (mode={mode}, approval_id={aid}). Approve via WebUI."
@@ -339,9 +332,8 @@ async def _wait_result(aid: str, mode: str, expires_at) -> str:
 async def _exec_tool(name: str, args: dict, agent_id: str) -> str:
     agent = storage.get_agent(agent_id) if agent_id else None
     # ── Reject if agent is disabled ──
-    if agent and not storage.agent_active(agent):  # SV_MCPGATE_OPS
-        return f"Error: agent '{agent_id}' is disabled or its grant expired."
-    allowed_hosts = agent.get("allowed_hosts", []) if agent else []
+    if not storage.agent_active(agent):
+        return "Error: named active agent required."
 
     if name == "list_hosts":
         hosts = storage.load_hosts()
@@ -349,15 +341,18 @@ async def _exec_tool(name: str, args: dict, agent_id: str) -> str:
             return "No hosts configured."
         lines = []
         for h in hosts:
-            if not h.get("enabled", True):
-                continue
-            if allowed_hosts and h["id"] not in allowed_hosts:
+            if not storage.check_agent_host(h, agent)[0]:
                 continue
             all_cs_ids = h.get("command_sets", [])
+            wl = storage.get_agent_whitelist(h, agent)
+            effective = {w["cmd"] for w in wl}
             sets_allow_ids = [sid for sid in all_cs_ids
-                              if (cs := storage.get_command_set(sid)) and cs.get("type", "allow") == "allow"]
-            sets_deny_ids = [sid for sid in all_cs_ids
-                             if (cs := storage.get_command_set(sid)) and cs.get("type") == "deny"]
+                              if (cs := storage.get_command_set(sid)) and cs.get("enabled", True)
+                              and cs.get("type", "allow") == "allow"
+                              and any(c["cmd"] in effective for c in cs.get("commands", []))]
+            sets_deny_ids = [sid for sid in dict.fromkeys(all_cs_ids + agent.get("command_sets", []))
+                             if (cs := storage.get_command_set(sid)) and cs.get("enabled", True)
+                             and cs.get("type") == "deny"]
             sets_allow = ", ".join(sets_allow_ids)
             sets_deny = ", ".join(sets_deny_ids)
             mode = h.get("approval_mode", "pessimistic")
@@ -366,7 +361,6 @@ async def _exec_tool(name: str, args: dict, agent_id: str) -> str:
                 line += f" allow=[{sets_allow}]"
             if sets_deny:
                 line += f" deny=[{sets_deny}]"
-            wl = storage.get_effective_whitelist(h)
             if wl:
                 cmds = [w["cmd"] for w in wl[:10]]
                 line += f"\n  commands: {', '.join(cmds)}"
@@ -376,7 +370,7 @@ async def _exec_tool(name: str, args: dict, agent_id: str) -> str:
         return "\n".join(lines) if lines else "No hosts available for this agent."
 
     elif name == "list_capabilities":
-        return _handle_list_capabilities(args, agent_id, agent, allowed_hosts)
+        return _handle_list_capabilities(args, agent_id, agent)
 
     elif name == "exec_command":
         host_id = args.get("host_id", "")
@@ -386,10 +380,9 @@ async def _exec_tool(name: str, args: dict, agent_id: str) -> str:
         h = storage.get_host(host_id)
         if not h:
             return f"Error: host '{host_id}' not found."
-        if not h.get("enabled", True):
-            return f"Error: host '{host_id}' is disabled."
-        if allowed_hosts and host_id not in allowed_hosts:
-            return f"Error: agent '{agent_id}' not allowed on host '{host_id}'."
+        ok, reason = storage.check_agent_host(h, agent)
+        if not ok:
+            return f"Error: {reason}"
 
         result = await executor.execute_command(
             host=h, command=command, agent=agent, agent_id=agent_id,
@@ -432,10 +425,9 @@ async def _exec_tool(name: str, args: dict, agent_id: str) -> str:
         h = storage.get_host(host_id)
         if not h:
             return f"Error: host '{host_id}' not found."
-        if not h.get("enabled", True):
-            return f"Error: host '{host_id}' is disabled."
-        if allowed_hosts and host_id not in allowed_hosts:
-            return f"Error: agent '{agent_id}' not allowed on host '{host_id}'."
+        ok, reason = storage.check_agent_host(h, agent)
+        if not ok:
+            return f"Error: {reason}"
         src = agent_id or "mcp-transport"
         ok, reason = storage.check_command_authorized(h, agent, "write_sandbox_file")
         if not ok:
@@ -449,9 +441,13 @@ async def _exec_tool(name: str, args: dict, agent_id: str) -> str:
                 "sandbox_dir": h.get("sandbox_path", "").strip() or "/tmp/mcp-sandbox"}
         if h.get("dry_run"):
             return f"Dry run: would {item['resolved']}"
-        mode = executor.get_approval_mode(h, storage.find_whitelist_entry(h, "write_sandbox_file") or {})
+        wl = storage.find_whitelist_entry(h, "write_sandbox_file")
+        if not wl:
+            return "Error: sandbox write policy missing."
+        mode = executor.get_approval_mode(h, wl)
+        item.update(recheck_version=1, policy_context=executor.approval_context(h, wl), approval_mode=mode)
         if mode == "auto":
-            r = await asyncio.to_thread(executor.run_queued, item)
+            r = await asyncio.to_thread(executor.run_queued, item, "auto")
             entry = {"host_id": host_id, "command": item["resolved"], "source": src,
                      "agent_id": agent_id, "sha256": sha, **r}
             storage.append_audit(entry)
@@ -495,26 +491,22 @@ async def _exec_tool(name: str, args: dict, agent_id: str) -> str:
 #  list_capabilities handler
 # ═══════════════════════════════════════════════════════════════════
 
-def _handle_list_capabilities(args: dict, agent_id: str, agent: Optional[dict], allowed_hosts: list) -> str:
+def _handle_list_capabilities(args: dict, agent_id: str, agent: Optional[dict]) -> str:
     """Return detailed capabilities for the current agent."""
     filter_host = args.get("host_id", "")
     filter_cs = args.get("command_set", "")
-    agent_cs = set(agent.get("command_sets", [])) if agent else set()
+    if not storage.agent_active(agent):
+        return "No capabilities found for the given filters."
 
     sections = []
     for h in storage.load_hosts():
-        if not h.get("enabled", True):
-            continue
-        if allowed_hosts and h["id"] not in allowed_hosts:
+        if not storage.check_agent_host(h, agent)[0]:
             continue
         if filter_host and h["id"] != filter_host:
             continue
 
-        host_cs_ids = h.get("command_sets", [])
-        if agent_cs:
-            effective_cs_ids = [sid for sid in host_cs_ids if sid in agent_cs]
-        else:
-            effective_cs_ids = host_cs_ids
+        effective = {w["cmd"] for w in storage.get_agent_whitelist(h, agent)}
+        effective_cs_ids = h.get("command_sets", [])
 
         mode = h.get("approval_mode", "pessimistic")
         host_section = [f"═══ Host: {h['id']} ({h.get('name', '')}) | mode={mode} ═══"]
@@ -527,13 +519,17 @@ def _handle_list_capabilities(args: dict, agent_id: str, agent: Optional[dict], 
             if filter_cs and cs["id"] != filter_cs:
                 continue
 
+            visible = [c for c in cs.get("commands", [])
+                       if cs_type == "deny" or c["cmd"] in effective]
+            if not visible:
+                continue
             desc = cs.get("description", "")
             header = f"\n  [{cs_type.upper()}] {sid}"
             if desc:
                 header += f" — {desc}"
             host_section.append(header)
 
-            for cmd_entry in cs.get("commands", []):
+            for cmd_entry in visible:
                 cmd = cmd_entry["cmd"]
                 cmd_desc = cmd_entry.get("description", "")
                 line = f"    • {cmd}"
@@ -574,18 +570,7 @@ def _format_blocked_response(result: dict, host: dict, command: str, agent: Opti
     parts.append(f"Host: {host['id']}, Command: {command}")
 
     # Find similar commands
-    wl = storage.get_effective_whitelist(host)
-
-    # If agent has command sets, intersect
-    if agent:
-        agent_allow_cmds = set()
-        for sid in agent.get("command_sets", []):
-            cs = storage.get_command_set(sid)
-            if cs and cs.get("enabled", True) and cs.get("type", "allow") == "allow":
-                for c in cs.get("commands", []):
-                    agent_allow_cmds.add(c["cmd"])
-        if agent_allow_cmds:
-            wl = [w for w in wl if w["cmd"] in agent_allow_cmds]
+    wl = storage.get_agent_whitelist(host, agent)
 
     similar = _find_similar_commands(command, wl)
     if similar:

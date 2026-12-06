@@ -10,6 +10,8 @@ Changes vs previous:
 """
 
 import asyncio
+import hashlib
+import json
 import functools
 import html
 import re
@@ -79,12 +81,108 @@ def deny_hit(cmd: str, deny: set) -> Optional[str]:
     return None
 
 
-def run_queued(item: dict) -> dict:
+def approval_context(host: dict, wl: dict) -> str:
+    # Привязка заявки к назначению и действующему шаблону.
+    target = {k: host.get(k) for k in (
+        "id", "hostname", "port", "user", "key_path", "sandbox_path", "platform")}
+    raw = json.dumps([target, wl, get_approval_mode(host, wl)], sort_keys=True,
+                     ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def recheck_queued(item: dict, trigger: str) -> tuple:
+    # Запрещаем старые или неполные заявки; не используем старый resolved вслепую.
+    if item.get("recheck_version") != 1:
+        raise ValueError("approval must be resubmitted")
+    h = storage.get_host(item["host_id"])
+    if not h or not h.get("enabled", True) or h.get("dry_run"):
+        raise ValueError("host unavailable or dry-run")
+    aid = item.get("agent_id")
+    if not isinstance(aid, str) or not aid or aid == "__global__":
+        raise ValueError("named agent required for queued execution")
+    agent = storage.get_agent(aid)
+    ok, reason = storage.check_agent_host(h, agent)
+    if not ok:
+        raise ValueError(reason)
+    cmd = item["command"]
+    ok, _ = storage.check_command_authorized(h, agent, cmd)
+    wl = storage.find_whitelist_entry(h, cmd)
+    if not ok or not wl:
+        raise ValueError("command access revoked")
+    mode = get_approval_mode(h, wl)
+    if item.get("policy_context") != approval_context(h, wl):
+        raise ValueError("target or command policy changed")
+    if mode != item.get("approval_mode"):
+        raise ValueError("approval mode changed")
+    if trigger == "timeout":
+        if mode != "optimistic" or item.get("auto_resolved") != "timeout_approve":
+            raise ValueError("automatic approval no longer allowed")
+    elif trigger == "auto":
+        if mode != "auto":
+            raise ValueError("automatic execution not allowed")
+    elif trigger == "manual":
+        if mode not in ("pessimistic", "optimistic", "strict") or item.get("auto_resolved"):
+            raise ValueError("manual approval mismatch")
+    else:
+        raise ValueError("unknown approval trigger")
+    if trigger != "auto" and item.get("status") != "approved":
+        raise ValueError("approval not resolved")
+    kind = item.get("kind", "command")
+    if kind == "write_sandbox":
+        if cmd != "write_sandbox_file":
+            raise ValueError("invalid operation kind")
+        path = (h.get("sandbox_path") or "").strip() or "/tmp/mcp-sandbox"
+        if item.get("sandbox_dir") != path:
+            raise ValueError("sandbox path changed")
+        name, payload = item.get("filename"), item.get("payload")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", name):
+            raise ValueError("invalid filename")
+        if not isinstance(payload, str) or not payload or len(payload.encode()) > 102400:
+            raise ValueError("invalid payload")
+        if hashlib.sha256(payload.encode()).hexdigest() != item.get("sha256"):
+            raise ValueError("payload changed")
+        return h, None
+    if kind != "command" or cmd == "write_sandbox_file":
+        raise ValueError("invalid operation kind")
+    args = item.get("validated_args")
+    if not isinstance(args, dict):
+        raise ValueError("approval arguments missing")
+    resolved = params.validate_and_substitute(wl, args) if params.entry_has_params(wl) else cmd
+    if resolved != item.get("resolved"):
+        raise ValueError("resolved command changed")
+    deny = storage.get_effective_deny(h) | storage._collect_commands_from_sets(agent.get("command_sets", []), "deny")
+    if deny_hit(resolved, deny):
+        raise ValueError("resolved command denied")
+    return h, resolved
+
+
+def run_queued(item: dict, trigger: str = "manual") -> dict:
+    # Только один worker может получить каноническую заявку из БД.
+    aid = item.get("approval_id")
+    queued = trigger != "auto"
+    if queued:
+        item = storage.start_queue_execution(aid, trigger)
+        if item is None:
+            return {"status": "blocked", "error": "approval already claimed or unavailable"}
+    try:
+        with storage.fresh_policy():
+            result = _execute_approved_item(item, trigger)
+    except Exception:
+        result = {"status": "error", "error": "execution outcome unconfirmed; do not retry automatically"}
+    if queued:
+        if not storage.finish_queue_execution(aid, result):
+            raise RuntimeError("execution result not committed; do not retry")
+    return result
+
+
+def _execute_approved_item(item: dict, trigger: str = "manual") -> dict:
     """SV_MCPGATE_V015: the ONLY place an approved queue item is executed
     (main.api_approve / tasks.approval_loop). The MCP waiter never executes."""
-    h = storage.get_host(item["host_id"])
-    if not h:
-        return {"status": "error", "error": f"host '{item['host_id']}' not found", "duration_ms": 0}
+    try:
+        h, resolved = recheck_queued(item, trigger)
+    except Exception:
+        # Без содержимого команды, параметров или исключения в audit.
+        return {"status": "blocked", "error": "approval recheck failed; resubmit request", "duration_ms": 0}
     if item.get("kind") == "write_sandbox":
         r = ssh_client.write_sandbox_file(h, item["filename"], item.get("payload", ""), item["sandbox_dir"])
         ok = bool(r.get("ok"))
@@ -93,7 +191,7 @@ def run_queued(item: dict) -> dict:
                           if ok else "",
                 "error": r.get("error", ""), "duration_ms": r.get("duration_ms", 0)}
     try:
-        return execute_with_secrets(h, item.get("resolved", item["command"]))
+        return execute_with_secrets(h, resolved)
     except ValueError as ve:
         return {"status": "error", "error": str(ve), "duration_ms": 0}
 
@@ -151,7 +249,11 @@ async def execute_command(
             await _bcast(entry)
             return {"action": "blocked", "reason": "not in whitelist", "entry": entry}
     else:
-        allowed, reason = storage.check_command_authorized(host, agent, command)
+        # Не допускаем анонимный или legacy global вызов.
+        agent = storage.get_agent(agent_id) if agent_id and agent_id != "__global__" else None
+        allowed, reason = storage.check_agent_host(host, agent)
+        if allowed:
+            allowed, reason = storage.check_command_authorized(host, agent, command)
         if not allowed:
             entry = {"host_id": host["id"], "command": command, "source": source,
                      "agent_id": agent_id, "status": "blocked", "reason": reason}
@@ -232,7 +334,15 @@ async def execute_command(
         if delay > 0:
             await asyncio.sleep(delay)
         try:
-            result = await asyncio.to_thread(execute_with_secrets, host, resolved_cmd)
+            if skip_approval:
+                result = await asyncio.to_thread(execute_with_secrets, host, resolved_cmd)
+            else:
+                immediate = {"host_id": host["id"], "agent_id": agent_id,
+                             "command": command, "resolved": resolved_cmd,
+                             "approval_mode": mode, "recheck_version": 1,
+                             "policy_context": approval_context(host, wl),
+                             "validated_args": dict(args or {})}
+                result = await asyncio.to_thread(run_queued, immediate, "auto")
         except ValueError as ve:
             entry = {"host_id": host["id"], "command": command, "source": source,
                      "agent_id": agent_id, "status": "blocked", "reason": str(ve)}
@@ -253,6 +363,8 @@ async def execute_command(
         "host_id": host["id"], "command": command, "resolved": resolved_cmd,
         "source": source, "agent_id": agent_id, "approval_mode": mode,
         "timeout": timeout if mode != "strict" else 0,
+        "recheck_version": 1, "policy_context": approval_context(host, wl),
+        "validated_args": dict(args or {}),
     }
     aid = storage.add_to_queue(item)
     pending_event = {

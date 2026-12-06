@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Security
+- Fail-closed agent host and command-set authorization.
+- Fresh policy validation before command dispatch.
+- Transactional SQLite approval queue with one-shot execution claims.
+- No automatic replay after an uncertain execution outcome.
+- Legacy queue migration without execution of historical requests.
+- Isolated S1-S3 release integration tests.
+
 ## [0.2.3] — 2026-10-17
 
 ### Changed
